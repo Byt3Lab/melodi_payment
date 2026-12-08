@@ -1,0 +1,74 @@
+<link rel="stylesheet" href="{{ _url('static', {'module': 'melodi_payment', 'path': ['spa', 'payment', 'payment.css']}) }}">
+
+<div class="container-fluid py-3 px-3 px-md-4 melodi-payment-spa">
+  <script type="application/json" id="melodi-payment-i18n">{{ {
+    'title': t('payment.title', 'Paiements & Encaissements'),
+    'subtitle': t('payment.subtitle', 'Suivi autonome des paiements entrants, sortants, remboursements et moyens de paiement.'),
+    'refresh': t('payment.refresh', 'Actualiser'),
+    'seedDefaults': t('payment.seed_defaults', 'Initialiser moyens'),
+    'seedConfirm': t('payment.seed_confirm', 'Charger les moyens de paiement par défaut ?'),
+    'seedSuccess': t('payment.seed_success', 'Moyens de paiement initialisés.'),
+    'newPayment': t('payment.new_payment', 'Nouveau paiement'),
+    'tabAll': t('payment.tab_all', 'Tous'),
+    'tabPending': t('payment.tab_pending', 'En attente'),
+    'tabCompleted': t('payment.tab_completed', 'Validés'),
+    'tabProviders': t('payment.tab_providers', 'Moyens de paiement'),
+    'kpiTotal': t('payment.kpi_total', 'Transactions'),
+    'kpiInbound': t('payment.kpi_inbound', 'Encaissements nets'),
+    'kpiOutbound': t('payment.kpi_outbound', 'Décaissements nets'),
+    'kpiPending': t('payment.kpi_pending', 'En attente'),
+    'searchPlaceholder': t('payment.search_placeholder', 'Rechercher par numéro, payeur, référence...'),
+    'filterSourcePlaceholder': t('payment.filter_source_placeholder', 'Filtrer par module origine (ex: byt3lab_asso)...'),
+    'colNumber': t('payment.col_number', 'Numéro'),
+    'colPayer': t('payment.col_payer', 'Payeur / Bénéficiaire'),
+    'colProvider': t('payment.col_provider', 'Moyen'),
+    'colAmount': t('payment.col_amount', 'Montant'),
+    'colSource': t('payment.col_source', 'Origine'),
+    'colStatus': t('payment.col_status', 'Statut'),
+    'colActions': t('payment.col_actions', 'Actions'),
+    'actionComplete': t('payment.action_complete', 'Valider'),
+    'actionRefund': t('payment.action_refund', 'Rembourser'),
+    'fieldDirection': t('payment.field_direction', 'Sens'),
+    'dirInbound': t('payment.dir_inbound', 'Entrant (Encaissement)'),
+    'dirOutbound': t('payment.dir_outbound', 'Sortant (Décaissement)'),
+    'fieldProvider': t('payment.field_provider', 'Moyen de paiement'),
+    'fieldPayer': t('payment.field_payer', 'Nom du payeur / bénéficiaire'),
+    'fieldAmount': t('payment.field_amount', 'Montant'),
+    'fieldCurrency': t('payment.field_currency', 'Devise'),
+    'fieldReference': t('payment.field_reference', 'Référence externe'),
+    'autoComplete': t('payment.auto_complete', 'Valider immédiatement'),
+    'save': t('payment.save', 'Enregistrer'),
+    'cancel': t('payment.cancel', 'Annuler'),
+    'refundPrompt': t('payment.refund_prompt', 'Montant à rembourser :'),
+    'deleteConfirm': t('payment.delete_confirm', 'Supprimer ce paiement ?'),
+    'savedSuccess': t('payment.saved_success', 'Paiement enregistré.'),
+    'completedSuccess': t('payment.completed_success', 'Paiement validé.'),
+    'refundedSuccess': t('payment.refunded_success', 'Remboursement effectué.'),
+    'deletedSuccess': t('payment.deleted_success', 'Paiement supprimé.'),
+    'emptyTitle': t('payment.empty_title', 'Aucun paiement'),
+    'emptyDesc': t('payment.empty_desc', 'Enregistrez un paiement ou laissez un module métier en initier.')
+  } | tojson }}</script>
+
+  <div id="melodi-payment-app">
+    {# Squelette de chargement serveur (zéro FOUC avant hydratation MelodiJS) #}
+    <div class="ds-card p-3 p-md-4">
+      <div class="d-flex flex-column flex-md-row justify-content-between gap-3 mb-4">
+        <div>
+          <div class="ds-skeleton-line mb-2" style="width: 220px; height: 28px;"></div>
+          <div class="ds-skeleton-line" style="width: 300px; height: 16px;"></div>
+        </div>
+        <div class="ds-skeleton-line" style="width: 180px; height: 40px;"></div>
+      </div>
+      <div class="row g-3 mb-4">
+        <div class="col-6 col-md-3"><div class="ds-skeleton-line" style="height: 76px;"></div></div>
+        <div class="col-6 col-md-3"><div class="ds-skeleton-line" style="height: 76px;"></div></div>
+        <div class="col-6 col-md-3"><div class="ds-skeleton-line" style="height: 76px;"></div></div>
+        <div class="col-6 col-md-3"><div class="ds-skeleton-line" style="height: 76px;"></div></div>
+      </div>
+      <div class="ds-skeleton-line mb-2" style="width: 100%; height: 48px;"></div>
+      <div class="ds-skeleton-line" style="width: 100%; height: 48px;"></div>
+    </div>
+  </div>
+</div>
+
+<script type="module" src="{{ _url('static', {'module': 'melodi_payment', 'path': ['spa', 'payment', 'app.js']}) }}"></script>

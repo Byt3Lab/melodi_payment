@@ -1,281 +1,157 @@
-import uuid
-from datetime import datetime, timedelta, date
-from decimal import Decimal
-from typing import Optional, List, Dict, Any
-from sqlalchemy import select, func, desc, asc, or_, and_
-from sqlalchemy.ext.asyncio import AsyncSession
+from __future__ import annotations
 
-from ..models.payment import PaymentModel, PaymentStatus
-from ..models.refund import RefundModel, RefundStatus
+from typing import Any
+
+from sqlalchemy import delete as sqla_delete, func, or_, select
+
+from modules.melodi_payment.config import PaymentConfig
+from modules.melodi_payment.models.payment_model import (
+    PaymentModel,
+    PaymentProviderModel,
+    RefundModel,
+)
 
 
 class PaymentRepository:
+    def __init__(self, module: Any) -> None:
+        self.module = module
 
-    @staticmethod
-    async def get_by_id(session: AsyncSession, payment_db_id: int, lock: bool = False) -> Optional[PaymentModel]:
-        stmt = select(PaymentModel).where(PaymentModel.id == payment_db_id)
-        if lock:
-            stmt = stmt.with_for_update()
-        res = await session.execute(stmt)
-        return res.scalar_one_or_none()
+    def _clamp_pagination(self, limit: int | None, offset: int | None) -> tuple[int, int]:
+        lim = PaymentConfig.DEFAULT_LIMIT if limit is None else max(1, min(int(limit), PaymentConfig.MAX_LIMIT))
+        off = 0 if offset is None else max(0, int(offset))
+        return lim, off
 
-    @staticmethod
-    async def get_by_payment_id(session: AsyncSession, payment_id: str, lock: bool = False) -> Optional[PaymentModel]:
-        stmt = select(PaymentModel).where(PaymentModel.payment_id == str(payment_id))
-        if lock:
-            stmt = stmt.with_for_update()
-        res = await session.execute(stmt)
-        return res.scalar_one_or_none()
+    async def get_stats(self, *, source_module: str | None = None) -> dict[str, Any]:
+        async with self.module.app.db.get_session() as session:
+            base = select(PaymentModel)
+            if source_module:
+                base = base.where(PaymentModel.source_module == source_module.strip())
+            sub = base.subquery()
 
-    @staticmethod
-    async def get_by_reference(session: AsyncSession, reference: str, lock: bool = False) -> Optional[PaymentModel]:
-        stmt = select(PaymentModel).where(PaymentModel.reference == str(reference))
-        if lock:
-            stmt = stmt.with_for_update()
-        res = await session.execute(stmt)
-        return res.scalar_one_or_none()
+            total = int((await session.execute(select(func.count()).select_from(sub))).scalar() or 0)
+            completed = int((await session.execute(select(func.count()).select_from(sub).where(sub.c.status.in_(["completed", "partially_refunded"])))).scalar() or 0)
+            pending = int((await session.execute(select(func.count()).select_from(sub).where(sub.c.status == "pending"))).scalar() or 0)
+            total_in = float((await session.execute(select(func.coalesce(func.sum(sub.c.amount - sub.c.refunded_amount), 0)).where(sub.c.direction == "inbound", sub.c.status.in_(["completed", "partially_refunded"])))).scalar() or 0)
+            total_out = float((await session.execute(select(func.coalesce(func.sum(sub.c.amount - sub.c.refunded_amount), 0)).where(sub.c.direction == "outbound", sub.c.status.in_(["completed", "partially_refunded"])))).scalar() or 0)
+            return {
+                "total": total,
+                "completed": completed,
+                "pending": pending,
+                "total_inbound": round(total_in, 2),
+                "total_outbound": round(total_out, 2),
+            }
 
-    @staticmethod
-    async def get_by_idempotency_key(session: AsyncSession, idempotency_key: str) -> Optional[PaymentModel]:
-        if not idempotency_key:
-            return None
-        stmt = select(PaymentModel).where(PaymentModel.idempotency_key == str(idempotency_key))
-        res = await session.execute(stmt)
-        return res.scalar_one_or_none()
+    async def count_by_prefix(self, prefix: str) -> int:
+        async with self.module.app.db.get_session() as session:
+            return int((await session.execute(select(func.count(PaymentModel.id)).where(PaymentModel.payment_number.like(f"{prefix}%")))).scalar() or 0)
 
-    @staticmethod
-    async def create_payment(
-        session: AsyncSession,
-        amount: Decimal,
-        currency: str,
-        reference: Optional[str] = None,
-        idempotency_key: Optional[str] = None,
-        method: Optional[str] = None,
-        provider: Optional[str] = None,
-        description: Optional[str] = None,
-        source_type: Optional[str] = None,
-        source_id: Optional[str] = None,
-        payer: Optional[dict] = None,
-        metadata: Optional[dict] = None,
-        expires_at: Optional[datetime] = None,
-    ) -> PaymentModel:
-        p_id = f"pay_{uuid.uuid4().hex[:16]}"
-        now = datetime.utcnow()
-        ref = reference or f"PAY-{now.strftime('%Y%m%d')}-{uuid.uuid4().hex[:6].upper()}"
+    # ─── Providers ─────────────────────────────────────────────────────────────
 
-        payment = PaymentModel(
-            payment_id=p_id,
-            reference=ref,
-            idempotency_key=idempotency_key,
-            amount=amount,
-            currency=currency.upper().strip(),
-            status=PaymentStatus.PENDING,
-            method=method,
-            provider=provider,
-            description=description,
-            source_type=source_type,
-            source_id=str(source_id) if source_id is not None else None,
-            expires_at=expires_at,
-        )
-        if payer:
-            payment.payer = payer
-        if metadata:
-            payment.metadata_dict = metadata
+    async def list_providers(self, *, active_only: bool = False) -> list[PaymentProviderModel]:
+        async with self.module.app.db.get_session() as session:
+            stmt = select(PaymentProviderModel)
+            if active_only:
+                stmt = stmt.where(PaymentProviderModel.is_active.is_(True))
+            rows = (await session.execute(stmt.order_by(PaymentProviderModel.name.asc()))).scalars().all()
+            return list(rows)
 
-        session.add(payment)
-        await session.flush()
-        return payment
+    async def get_provider_by_code(self, code: str) -> PaymentProviderModel | None:
+        async with self.module.app.db.get_session() as session:
+            return (await session.execute(select(PaymentProviderModel).where(PaymentProviderModel.code == code.strip().upper()))).scalar_one_or_none()
 
-    @staticmethod
-    def _apply_filters(
-        stmt,
-        status: Optional[str] = None,
-        source_type: Optional[str] = None,
-        source_id: Optional[str] = None,
-        method: Optional[str] = None,
-        provider: Optional[str] = None,
-        currency: Optional[str] = None,
-        date_from: Optional[datetime] = None,
-        date_to: Optional[datetime] = None,
-        search: Optional[str] = None,
-    ):
-        if status:
-            stmt = stmt.where(PaymentModel.status == status)
-        if source_type:
-            stmt = stmt.where(PaymentModel.source_type == source_type)
-        if source_id:
-            stmt = stmt.where(PaymentModel.source_id == str(source_id))
-        if method:
-            stmt = stmt.where(PaymentModel.method == method)
-        if provider:
-            stmt = stmt.where(PaymentModel.provider == provider)
-        if currency:
-            stmt = stmt.where(PaymentModel.currency == currency.upper().strip())
-        if date_from:
-            stmt = stmt.where(PaymentModel.created_at >= date_from)
-        if date_to:
-            stmt = stmt.where(PaymentModel.created_at <= date_to)
-        if search:
-            term = f"%{search.strip()}%"
-            stmt = stmt.where(
-                or_(
-                    PaymentModel.reference.ilike(term),
-                    PaymentModel.payment_id.ilike(term),
-                    PaymentModel.description.ilike(term),
-                    PaymentModel.source_id.ilike(term),
-                    PaymentModel.payer_raw.ilike(term),
-                )
-            )
-        return stmt
+    async def create_provider(self, data: dict[str, Any]) -> PaymentProviderModel:
+        async with self.module.app.db.get_session() as session:
+            obj = PaymentProviderModel(**data)
+            session.add(obj)
+            await session.commit()
+            await session.refresh(obj)
+            return obj
 
-    @staticmethod
+    # ─── Payments ──────────────────────────────────────────────────────────────
+
     async def list_payments(
-        session: AsyncSession,
-        limit: int = 50,
-        offset: int = 0,
-        status: Optional[str] = None,
-        source_type: Optional[str] = None,
-        source_id: Optional[str] = None,
-        method: Optional[str] = None,
-        provider: Optional[str] = None,
-        currency: Optional[str] = None,
-        date_from: Optional[datetime] = None,
-        date_to: Optional[datetime] = None,
-        search: Optional[str] = None,
-        order_by: str = "created_at",
-        order_dir: str = "desc",
-    ) -> List[PaymentModel]:
-        stmt = select(PaymentModel)
-        stmt = PaymentRepository._apply_filters(
-            stmt,
-            status=status,
-            source_type=source_type,
-            source_id=source_id,
-            method=method,
-            provider=provider,
-            currency=currency,
-            date_from=date_from,
-            date_to=date_to,
-            search=search,
-        )
+        self,
+        *,
+        search: str | None = None,
+        status: str | None = None,
+        direction: str | None = None,
+        provider_code: str | None = None,
+        invoice_id: str | None = None,
+        contact_id: str | None = None,
+        source_module: str | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
+    ) -> tuple[list[PaymentModel], int]:
+        lim, off = self._clamp_pagination(limit, offset)
+        async with self.module.app.db.get_session() as session:
+            stmt = select(PaymentModel)
+            if status and status in PaymentConfig.VALID_STATUSES:
+                stmt = stmt.where(PaymentModel.status == status)
+            if direction and direction in PaymentConfig.VALID_DIRECTIONS:
+                stmt = stmt.where(PaymentModel.direction == direction)
+            if provider_code:
+                stmt = stmt.where(PaymentModel.provider_code == provider_code.strip().upper())
+            if invoice_id:
+                stmt = stmt.where(PaymentModel.invoice_id == invoice_id.strip())
+            if contact_id:
+                stmt = stmt.where(PaymentModel.contact_id == contact_id.strip())
+            if source_module:
+                stmt = stmt.where(PaymentModel.source_module == source_module.strip())
+            if search:
+                q = search.strip().lower()
+                stmt = stmt.where(
+                    or_(
+                        func.lower(PaymentModel.payment_number).contains(q),
+                        func.lower(PaymentModel.payer_name).contains(q),
+                        func.lower(func.coalesce(PaymentModel.external_reference, "")).contains(q),
+                        func.lower(func.coalesce(PaymentModel.source_reference, "")).contains(q),
+                        func.lower(PaymentModel.source_module).contains(q),
+                    )
+                )
+            total = int((await session.execute(select(func.count()).select_from(stmt.subquery()))).scalar() or 0)
+            rows = (await session.execute(stmt.order_by(PaymentModel.created_at.desc()).limit(lim).offset(off))).scalars().all()
+            return list(rows), total
 
-        col = getattr(PaymentModel, order_by, PaymentModel.created_at)
-        sort_fn = desc if order_dir.lower() == "desc" else asc
-        stmt = stmt.order_by(sort_fn(col)).offset(offset).limit(limit)
+    async def get_payment(self, payment_id: str, session: Any = None) -> PaymentModel | None:
+        if session is not None:
+            return (await session.execute(select(PaymentModel).where(PaymentModel.id == payment_id))).scalar_one_or_none()
+        async with self.module.app.db.get_session() as own:
+            return (await own.execute(select(PaymentModel).where(PaymentModel.id == payment_id))).scalar_one_or_none()
 
-        res = await session.execute(stmt)
-        return list(res.scalars().all())
+    async def create_payment(self, data: dict[str, Any]) -> PaymentModel:
+        async with self.module.app.db.get_session() as session:
+            obj = PaymentModel(**data)
+            session.add(obj)
+            await session.commit()
+            await session.refresh(obj)
+            return obj
 
-    @staticmethod
-    async def count_payments(
-        session: AsyncSession,
-        status: Optional[str] = None,
-        source_type: Optional[str] = None,
-        source_id: Optional[str] = None,
-        method: Optional[str] = None,
-        provider: Optional[str] = None,
-        currency: Optional[str] = None,
-        date_from: Optional[datetime] = None,
-        date_to: Optional[datetime] = None,
-        search: Optional[str] = None,
-    ) -> int:
-        stmt = select(func.count(PaymentModel.id))
-        stmt = PaymentRepository._apply_filters(
-            stmt,
-            status=status,
-            source_type=source_type,
-            source_id=source_id,
-            method=method,
-            provider=provider,
-            currency=currency,
-            date_from=date_from,
-            date_to=date_to,
-            search=search,
-        )
+    async def update_payment(self, payment_id: str, data: dict[str, Any], session: Any = None) -> PaymentModel | None:
+        if session is not None:
+            obj = await self.get_payment(payment_id, session=session)
+            if not obj:
+                return None
+            for k, v in data.items():
+                setattr(obj, k, v)
+            await session.flush()
+            await session.refresh(obj)
+            return obj
+        async with self.module.app.db.get_session() as own:
+            obj = await self.get_payment(payment_id, session=own)
+            if not obj:
+                return None
+            for k, v in data.items():
+                setattr(obj, k, v)
+            await own.commit()
+            await own.refresh(obj)
+            return obj
 
-        res = await session.execute(stmt)
-        return res.scalar() or 0
+    async def delete_payment(self, payment_id: str, session: Any) -> None:
+        await session.execute(sqla_delete(PaymentModel).where(PaymentModel.id == payment_id))
 
-    @staticmethod
-    async def get_dashboard_stats(session: AsyncSession) -> Dict[str, Any]:
-        """Calcule des statistiques réelles et agrégées pour le tableau de bord des paiements."""
-        now = datetime.utcnow()
-        start_of_today = datetime(now.year, now.month, now.day)
-
-        # 1. Tous les paiements récents pour agrégations
-        stmt_all = select(PaymentModel)
-        res_all = await session.execute(stmt_all)
-        payments: List[PaymentModel] = list(res_all.scalars().all())
-
-        total_count = len(payments)
-        total_volume = Decimal("0.0000")
-        succeeded_volume = Decimal("0.0000")
-
-        today_count = 0
-        today_volume = Decimal("0.0000")
-
-        by_status: Dict[str, int] = {}
-        by_method: Dict[str, int] = {}
-        by_provider: Dict[str, int] = {}
-        by_currency: Dict[str, Decimal] = {}
-
-        for p in payments:
-            st = p.status.value if hasattr(p.status, "value") else str(p.status)
-            by_status[st] = by_status.get(st, 0) + 1
-
-            amt = p.amount or Decimal("0.0000")
-            total_volume += amt
-
-            if st == "succeeded":
-                succeeded_volume += amt
-
-            if p.created_at and p.created_at >= start_of_today:
-                today_count += 1
-                today_volume += amt
-
-            if p.method:
-                by_method[p.method] = by_method.get(p.method, 0) + 1
-            if p.provider:
-                by_provider[p.provider] = by_provider.get(p.provider, 0) + 1
-            if p.currency:
-                by_currency[p.currency] = by_currency.get(p.currency, Decimal("0.0000")) + amt
-
-        # 2. Total des remboursements
-        stmt_ref = select(func.coalesce(func.sum(RefundModel.amount), 0)).where(
-            RefundModel.status == RefundStatus.SUCCEEDED
-        )
-        res_ref = await session.execute(stmt_ref)
-        total_refunded = Decimal(str(res_ref.scalar() or 0))
-
-        # 3. Évolution sur les 7 derniers jours (données réelles)
-        recent_days = []
-        for i in range(6, -1, -1):
-            day_date = (now - timedelta(days=i)).date()
-            day_count = sum(1 for p in payments if p.created_at and p.created_at.date() == day_date)
-            day_volume = sum(
-                float(p.amount) for p in payments
-                if p.created_at and p.created_at.date() == day_date and (p.status.value if hasattr(p.status, "value") else str(p.status)) == "succeeded"
-            )
-            recent_days.append({
-                "date": day_date.strftime("%d/%m"),
-                "count": day_count,
-                "volume": day_volume,
-            })
-
-        return {
-            "total_count": total_count,
-            "total_volume": float(total_volume),
-            "succeeded_count": by_status.get("succeeded", 0),
-            "succeeded_volume": float(succeeded_volume),
-            "pending_count": by_status.get("pending", 0) + by_status.get("processing", 0),
-            "failed_count": by_status.get("failed", 0) + by_status.get("cancelled", 0) + by_status.get("expired", 0),
-            "refunded_count": by_status.get("refunded", 0) + by_status.get("partially_refunded", 0),
-            "total_refunded_volume": float(total_refunded),
-            "today_count": today_count,
-            "today_volume": float(today_volume),
-            "by_status": by_status,
-            "by_method": by_method,
-            "by_provider": by_provider,
-            "by_currency": {k: float(v) for k, v in by_currency.items()},
-            "recent_days": recent_days,
-        }
+    async def create_refund(self, data: dict[str, Any], session: Any) -> RefundModel:
+        obj = RefundModel(**data)
+        session.add(obj)
+        await session.flush()
+        await session.refresh(obj)
+        return obj

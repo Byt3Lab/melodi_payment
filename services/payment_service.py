@@ -1,460 +1,269 @@
-from datetime import datetime, timedelta
-from decimal import Decimal
-from typing import Dict, Any, Optional, List
-from sqlalchemy.ext.asyncio import AsyncSession
+from __future__ import annotations
 
-from ..config import DEFAULT_EXPIRATION_MINUTES, DEFAULT_CURRENCY
-from ..models.payment import PaymentModel, PaymentStatus
-from ..models.payment_attempt import PaymentAttemptModel, AttemptStatus
-from ..repositories.payment_repository import PaymentRepository
-from ..repositories.payment_attempt_repository import PaymentAttemptRepository
-from ..services.provider_service import ProviderService
-from ..hooks.events import PaymentEventPublisher
-from ..hooks.filters import PaymentFilters
+import json
+import uuid
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from typing import Any
+
+from modules.melodi_payment.config import PaymentConfig
+from modules.melodi_payment.repositories.payment_repository import PaymentRepository
+
+
+DEFAULT_PROVIDERS: list[dict[str, str]] = [
+    {"code": "CASH", "name": "Espèces", "provider_type": "manual"},
+    {"code": "MOBILE_MONEY", "name": "Mobile Money (OM / MoMo)", "provider_type": "gateway"},
+    {"code": "BANK_TRANSFER", "name": "Virement Bancaire", "provider_type": "manual"},
+    {"code": "CARD", "name": "Carte Bancaire", "provider_type": "gateway"},
+    {"code": "CHECK", "name": "Chèque", "provider_type": "manual"},
+]
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+class PaymentError(Exception):
+    status_code = 400
+    code = "PAYMENT_ERROR"
+
+    def __init__(self, message: str, *, code: str | None = None, status_code: int | None = None, details: dict | None = None):
+        super().__init__(message)
+        self.message = message
+        if code:
+            self.code = code
+        if status_code:
+            self.status_code = status_code
+        self.details = details or {}
+
+
+class PaymentValidationError(PaymentError):
+    status_code = 400
+    code = "VALIDATION_FAILED"
+
+
+class PaymentNotFoundError(PaymentError):
+    status_code = 404
+    code = "NOT_FOUND"
+
+
+class PaymentStateError(PaymentError):
+    status_code = 409
+    code = "INVALID_STATE_TRANSITION"
+
+
+class PaymentVetoError(PaymentError):
+    status_code = 409
+    code = "DELETE_RESTRICTED"
 
 
 class PaymentService:
-    """Service central orchestrant le cycle de vie des paiements et la machine d'états finis."""
+    def __init__(self, module: Any) -> None:
+        self.module = module
+        self.repo = PaymentRepository(module)
 
-    @staticmethod
-    async def create_payment(
-        session: AsyncSession,
-        amount: Decimal | float | str,
-        currency: Optional[str] = None,
-        reference: Optional[str] = None,
-        idempotency_key: Optional[str] = None,
-        description: Optional[str] = None,
-        source_type: Optional[str] = None,
-        source_id: Optional[str] = None,
-        payer: Optional[Dict[str, Any]] = None,
-        metadata: Optional[Dict[str, Any]] = None,
-        expiration_minutes: Optional[int] = None,
-        module_instance=None,
-    ) -> Dict[str, Any]:
-        """
-        Crée une nouvelle demande de paiement avec vérification d'idempotence
-        et initialisation au statut 'pending'.
-        """
-        # 1. Vérification d'idempotence
-        if idempotency_key:
-            existing = await PaymentRepository.get_by_idempotency_key(session, idempotency_key)
-            if existing:
-                return {
-                    "is_idempotent": True,
-                    "payment": existing.to_dict(include_attempts=True, include_refunds=True)
-                }
-
-        # 2. Validation du montant et de la devise
+    async def _emit_event(self, event_name: str, payload: dict[str, Any]) -> None:
         try:
-            dec_amount = Decimal(str(amount))
+            await self.module.notify_event_listener(event_name, payload)
         except Exception:
-            raise ValueError(f"Montant invalide : {amount}")
+            pass
+        event_bus = getattr(getattr(self.module, "app", None), "event_bus", None)
+        if event_bus and hasattr(event_bus, "publish"):
+            try:
+                await event_bus.publish(self.module.dirname, event_name, payload)
+            except Exception:
+                pass
 
-        if dec_amount <= Decimal("0"):
-            raise ValueError("Le montant du paiement doit être strictement supérieur à zéro.")
-
-        curr = (currency or DEFAULT_CURRENCY).upper().strip()
-
-        # 3. Calcul de la date d'expiration
-        exp_min = expiration_minutes if expiration_minutes is not None else DEFAULT_EXPIRATION_MINUTES
-        expires_at = datetime.utcnow() + timedelta(minutes=exp_min) if exp_min > 0 else None
-
-        # 4. Filtre d'enrichissement des données avant création
-        create_payload = {
-            "amount": str(dec_amount),
-            "currency": curr,
-            "reference": reference,
-            "idempotency_key": idempotency_key,
-            "description": description,
-            "source_type": source_type,
-            "source_id": source_id,
-            "payer": payer or {},
-            "metadata": metadata or {},
-            "expires_at": expires_at.isoformat() if expires_at else None,
+    async def _run_before_delete(self, entity: Any, payment_id: str, session: Any) -> None:
+        payload = {
+            "entity": entity,
+            "entity_id": payment_id,
+            "session": session,
+            "allowed": True,
+            "reason": None,
         }
-        filtered_payload = await PaymentFilters.apply_filter(
-            module_instance,
-            PaymentFilters.FILTER_CREATE_DATA,
-            create_payload
-        )
-
-        # 5. Création en base
-        payment = await PaymentRepository.create_payment(
-            session=session,
-            amount=dec_amount,
-            currency=curr,
-            reference=filtered_payload.get("reference") or reference,
-            idempotency_key=idempotency_key,
-            description=filtered_payload.get("description") or description,
-            source_type=source_type,
-            source_id=source_id,
-            payer=filtered_payload.get("payer") or payer,
-            metadata=filtered_payload.get("metadata") or metadata,
-            expires_at=expires_at,
-        )
-
-        await session.flush()
-        payment_dict = payment.to_dict()
-
-        # 6. Émission de l'événement
-        if module_instance:
-            await PaymentEventPublisher.publish(
-                module_instance,
-                PaymentEventPublisher.EVENT_PAYMENT_CREATED,
-                payment_dict
+        result = await self.module.execute_filter("payment.before_delete", payload)
+        if isinstance(result, dict) and result.get("allowed", True) is False:
+            raise PaymentVetoError(
+                result.get("reason")
+                or "Suppression refusée : ce paiement est référencé par un autre module."
             )
 
-        return {
-            "is_idempotent": False,
-            "payment": payment_dict
-        }
-
-    @staticmethod
-    async def process_payment(
-        session: AsyncSession,
-        payment_id: str | int,
-        method: str,
-        module_instance=None,
-        context: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
-        """
-        Déclenche l'exécution d'une tentative de paiement via le moyen spécifié.
-        Verrouille la ligne de paiement (`lock=True`) pour garantir la cohérence d'état.
-        """
-        context = context or {}
-
-        # 1. Verrouillage pessimiste de la ressource
-        if isinstance(payment_id, int):
-            payment = await PaymentRepository.get_by_id(session, payment_id, lock=True)
-        else:
-            payment = await PaymentRepository.get_by_payment_id(session, str(payment_id), lock=True)
-
-        if not payment:
-            raise ValueError(f"Paiement #{payment_id} introuvable.")
-
-        # 2. Vérification de l'expiration
-        if payment.expires_at and payment.expires_at < datetime.utcnow():
-            payment.status = PaymentStatus.EXPIRED
-            await session.flush()
-            if module_instance:
-                await PaymentEventPublisher.publish(
-                    module_instance,
-                    PaymentEventPublisher.EVENT_PAYMENT_EXPIRED,
-                    payment.to_dict()
-                )
-            raise ValueError(f"Le paiement #{payment.payment_id} a expiré.")
-
-        # 3. Validation de la machine d'état
-        # On autorise le processing depuis 'pending' ou 'failed' (nouvelle tentative autorisée)
-        if payment.status not in (PaymentStatus.PENDING, PaymentStatus.FAILED):
-            raise ValueError(
-                f"Action impossible : le paiement a déjà le statut '{payment.status.value}'."
-            )
-
-        # 4. Résolution dynamique du provider pour cette méthode et contrôle d'activation
-        raw_provider = await ProviderService.resolve_provider_for_method(module_instance, method, require_active=False)
-        if not raw_provider:
-            raise ValueError(
-                f"Aucun fournisseur actif n'est capable de traiter le moyen de paiement '{method}'."
-            )
-
-        provider = await ProviderService.resolve_provider_for_method(module_instance, method, require_active=True)
-        if not provider:
-            raise ValueError(
-                f"Le fournisseur de paiement '{raw_provider}' associé à la méthode '{method}' est actuellement désactivé par l'administrateur."
-            )
-
-        # 5. Transition vers 'processing'
-        payment.status = PaymentStatus.PROCESSING
-        payment.method = method
-        payment.provider = provider
-        await session.flush()
-
-        if module_instance:
-            await PaymentEventPublisher.publish(
-                module_instance,
-                PaymentEventPublisher.EVENT_PAYMENT_PROCESSING,
-                payment.to_dict()
-            )
-
-        # 6. Création de la tentative de paiement
-        attempt = await PaymentAttemptRepository.create_attempt(
-            session=session,
-            payment_id=payment.id,
-            method=method,
-            provider=provider,
-            status=AttemptStatus.PROCESSING,
-            request_metadata={
-                "payer": payment.payer,
-                "context": context,
-            }
-        )
-
-        # 7. Préparation du payload et application des filtres de processing
-        attempt_payload = {
-            "payment_id": payment.payment_id,
-            "attempt_id": attempt.attempt_id,
-            "reference": payment.reference,
-            "amount": str(payment.amount),
-            "currency": payment.currency,
-            "method": method,
-            "payer": payment.payer,
-            "description": payment.description,
-            "metadata": payment.metadata_dict,
-            "context": context,
-        }
-        filtered_payload = await PaymentFilters.apply_filter(
-            module_instance,
-            PaymentFilters.FILTER_PROCESS_DATA,
-            attempt_payload
-        )
-
-        # 8. Appel de l'action du provider tiers via le HookManager
-        provider_res = {}
+    def _dec(self, value: Any, default: str = "0") -> Decimal:
         try:
-            if module_instance and hasattr(module_instance, "execute_action"):
-                provider_res = await module_instance.execute_action(
-                    provider,
-                    "process_payment",
-                    filtered_payload
-                )
-            else:
-                raise ValueError("Instance du module indisponible pour exécuter l'action provider.")
-        except Exception as e:
-            # Échec lors de la communication avec le provider
-            attempt.status = AttemptStatus.FAILED
-            attempt.error_code = "PROVIDER_INVOCATION_ERROR"
-            attempt.error_message = str(e)
-            payment.status = PaymentStatus.FAILED
-            await session.flush()
+            return Decimal(str(default if value in (None, "") else value))
+        except (InvalidOperation, TypeError, ValueError):
+            raise PaymentValidationError(f"Montant invalide : {value}")
 
-            if module_instance:
-                await PaymentEventPublisher.publish(
-                    module_instance,
-                    PaymentEventPublisher.EVENT_PAYMENT_FAILED,
-                    payment.to_dict()
-                )
-            return {
-                "status": "failed",
-                "payment_id": payment.payment_id,
-                "attempt_id": attempt.attempt_id,
-                "error": str(e),
-                "payment": payment.to_dict(),
-            }
+    async def _generate_number(self) -> str:
+        prefix = f"PAY-{_utcnow().year}-"
+        count = await self.repo.count_by_prefix(prefix)
+        return f"{prefix}{count + 1:05d}"
 
-        # 9. Traitement du résultat retourné par le provider
-        prov_status = (provider_res.get("status") or "failed").lower()
-        attempt.provider_reference = provider_res.get("provider_reference")
-        attempt.response_metadata = provider_res.get("response_metadata") or provider_res
+    async def get_stats(self, *, source_module: str | None = None) -> dict[str, Any]:
+        return await self.repo.get_stats(source_module=source_module)
 
-        if prov_status == "succeeded":
-            attempt.status = AttemptStatus.SUCCEEDED
-            payment.status = PaymentStatus.SUCCEEDED
-            await session.flush()
+    async def list_providers(self, *, active_only: bool = False) -> list[dict[str, Any]]:
+        return [p.to_dict() for p in await self.repo.list_providers(active_only=active_only)]
 
-            if module_instance:
-                await PaymentEventPublisher.publish(
-                    module_instance,
-                    PaymentEventPublisher.EVENT_PAYMENT_SUCCEEDED,
-                    payment.to_dict()
-                )
-        elif prov_status == "processing":
-            attempt.status = AttemptStatus.PROCESSING
-            payment.status = PaymentStatus.PROCESSING
-            await session.flush()
-        else:
-            attempt.status = AttemptStatus.FAILED
-            attempt.error_code = provider_res.get("error_code") or "PROVIDER_ERROR"
-            attempt.error_message = provider_res.get("error_message") or "Échec de la transaction."
-            payment.status = PaymentStatus.FAILED
-            await session.flush()
+    async def list_payments(self, **kwargs: Any) -> dict[str, Any]:
+        items, total = await self.repo.list_payments(**kwargs)
+        return {"items": [p.to_dict() for p in items], "total": total}
 
-            if module_instance:
-                await PaymentEventPublisher.publish(
-                    module_instance,
-                    PaymentEventPublisher.EVENT_PAYMENT_FAILED,
-                    payment.to_dict()
-                )
+    async def get_payment(self, payment_id: str) -> dict[str, Any]:
+        pid = str(payment_id or "").strip()
+        if not pid:
+            raise PaymentValidationError("payment_id requis.")
+        obj = await self.repo.get_payment(pid)
+        if not obj:
+            raise PaymentNotFoundError(f"Paiement introuvable : {pid}")
+        return obj.to_dict(include_refunds=True)
 
-        return {
-            "status": payment.status.value,
-            "payment_id": payment.payment_id,
-            "attempt_id": attempt.attempt_id,
-            "provider_reference": attempt.provider_reference,
-            "payment": payment.to_dict(include_attempts=True),
+    async def create_payment(self, payload: dict[str, Any], *, created_by: str | None = None) -> dict[str, Any]:
+        direction = str(payload.get("direction") or "inbound").strip().lower()
+        if direction not in PaymentConfig.VALID_DIRECTIONS:
+            raise PaymentValidationError(f"direction invalide ({PaymentConfig.VALID_DIRECTIONS}).")
+
+        payer_name = str(payload.get("payer_name") or "").strip()
+        if not payer_name:
+            raise PaymentValidationError("payer_name est requis.")
+
+        amount = self._dec(payload.get("amount"), "0").quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if amount <= 0:
+            raise PaymentValidationError("amount doit être strictement supérieur à 0.")
+
+        auto_complete = bool(payload.get("auto_complete", False))
+        status = "completed" if auto_complete else "pending"
+        metadata = payload.get("metadata")
+
+        data = {
+            "id": f"pay_{uuid.uuid4().hex[:12]}",
+            "payment_number": str(payload.get("payment_number") or "").strip().upper() or await self._generate_number(),
+            "direction": direction,
+            "status": status,
+            "provider_code": str(payload.get("provider_code") or "CASH").strip().upper(),
+            "external_reference": str(payload.get("external_reference") or "").strip() or None,
+            "amount": amount,
+            "refunded_amount": Decimal("0.00"),
+            "currency_code": str(payload.get("currency_code") or PaymentConfig.DEFAULT_CURRENCY).strip().upper(),
+            "payer_name": payer_name,
+            "payer_email": str(payload.get("payer_email") or "").strip().lower() or None,
+            "contact_id": str(payload.get("contact_id") or "").strip() or None,
+            "invoice_id": str(payload.get("invoice_id") or "").strip() or None,
+            "branch_id": str(payload.get("branch_id") or "").strip() or None,
+            "paid_at": _utcnow() if auto_complete else None,
+            "notes": str(payload.get("notes") or "").strip() or None,
+            "source_module": str(payload.get("source_module") or PaymentConfig.DEFAULT_SOURCE_MODULE).strip(),
+            "source_entity_type": str(payload.get("source_entity_type") or "").strip() or None,
+            "source_entity_id": str(payload.get("source_entity_id") or "").strip() or None,
+            "source_reference": str(payload.get("source_reference") or "").strip() or None,
+            "source_url": str(payload.get("source_url") or "").strip() or None,
+            "metadata_json": json.dumps(metadata, ensure_ascii=False) if isinstance(metadata, (dict, list)) else None,
+            "created_by": str(created_by).strip() if created_by else None,
         }
 
-    @staticmethod
-    async def verify_payment(
-        session: AsyncSession,
-        payment_id: str | int,
-        module_instance=None,
-    ) -> Dict[str, Any]:
-        """
-        Vérifie le statut d'un paiement en cours auprès de son fournisseur.
-        """
-        if isinstance(payment_id, int):
-            payment = await PaymentRepository.get_by_id(session, payment_id, lock=True)
-        else:
-            payment = await PaymentRepository.get_by_payment_id(session, str(payment_id), lock=True)
+        created = await self.repo.create_payment(data)
+        result = created.to_dict(include_refunds=True)
+        await self._emit_event("payment.created", result)
+        if auto_complete:
+            await self._emit_event("payment.completed", result)
+        return result
 
-        if not payment:
-            raise ValueError(f"Paiement #{payment_id} introuvable.")
+    async def complete_payment(self, payment_id: str, *, external_reference: str | None = None) -> dict[str, Any]:
+        pay = await self.repo.get_payment(str(payment_id or "").strip())
+        if not pay:
+            raise PaymentNotFoundError(f"Paiement introuvable : {payment_id}")
+        if pay.status != "pending":
+            raise PaymentStateError(f"Seul un paiement en attente peut être validé (statut actuel : {pay.status}).")
 
-        # Si le paiement est déjà dans un état terminal (succeeded, refunded, cancelled)
-        if payment.status in (PaymentStatus.SUCCEEDED, PaymentStatus.REFUNDED, PaymentStatus.CANCELLED):
-            return {
-                "payment_id": payment.payment_id,
-                "status": payment.status.value,
-                "verified": True,
-                "payment": payment.to_dict(include_attempts=True),
-            }
+        updates: dict[str, Any] = {"status": "completed", "paid_at": _utcnow()}
+        if external_reference:
+            updates["external_reference"] = external_reference.strip()
+        updated = await self.repo.update_payment(pay.id, updates)
+        result = updated.to_dict(include_refunds=True)
+        await self._emit_event("payment.completed", result)
+        return result
 
-        latest_attempt = await PaymentAttemptRepository.get_latest_attempt(session, payment.id)
-        if not latest_attempt or not latest_attempt.provider:
-            return {
-                "payment_id": payment.payment_id,
-                "status": payment.status.value,
-                "verified": False,
-                "message": "Aucune tentative de paiement à vérifier.",
-                "payment": payment.to_dict(include_attempts=True),
-            }
+    async def refund_payment(
+        self,
+        payment_id: str,
+        amount: float | str | Decimal,
+        *,
+        reason: str | None = None,
+        source_module: str | None = None,
+    ) -> dict[str, Any]:
+        pid = str(payment_id or "").strip()
+        ref_amt = self._dec(amount, "0").quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if ref_amt <= 0:
+            raise PaymentValidationError("Le montant du remboursement doit être > 0.")
 
-        # Interrogation du provider
-        verify_payload = {
-            "payment_id": payment.payment_id,
-            "attempt_id": latest_attempt.attempt_id,
-            "provider_reference": latest_attempt.provider_reference,
-            "reference": payment.reference,
-        }
+        async with self.module.app.db.get_session() as session:
+            async with session.begin():
+                pay = await self.repo.get_payment(pid, session=session)
+                if not pay:
+                    raise PaymentNotFoundError(f"Paiement introuvable : {pid}")
+                if pay.status not in ("completed", "partially_refunded"):
+                    raise PaymentStateError(f"Impossible de rembourser un paiement en statut '{pay.status}'.")
 
-        try:
-            res = await module_instance.execute_action(
-                latest_attempt.provider,
-                "verify_payment",
-                verify_payload
-            )
-            v_status = (res.get("status") or "").lower()
+                available = (Decimal(str(pay.amount)) - Decimal(str(pay.refunded_amount))).quantize(Decimal("0.01"))
+                if ref_amt > available:
+                    raise PaymentValidationError(f"Remboursement ({ref_amt}) supérieur au solde remboursable ({available}).")
 
-            if v_status == "succeeded" and payment.status != PaymentStatus.SUCCEEDED:
-                latest_attempt.status = AttemptStatus.SUCCEEDED
-                payment.status = PaymentStatus.SUCCEEDED
-                await session.flush()
-                await PaymentEventPublisher.publish(
-                    module_instance,
-                    PaymentEventPublisher.EVENT_PAYMENT_SUCCEEDED,
-                    payment.to_dict()
+                new_refunded = (Decimal(str(pay.refunded_amount)) + ref_amt).quantize(Decimal("0.01"))
+                new_status = "refunded" if new_refunded == Decimal(str(pay.amount)) else "partially_refunded"
+
+                await self.repo.create_refund(
+                    {
+                        "id": f"ref_{uuid.uuid4().hex[:12]}",
+                        "payment_id": pay.id,
+                        "amount": ref_amt,
+                        "reason": str(reason or "").strip() or None,
+                        "status": "completed",
+                        "source_module": str(source_module or PaymentConfig.DEFAULT_SOURCE_MODULE).strip(),
+                    },
+                    session=session,
                 )
-            elif v_status == "failed" and payment.status != PaymentStatus.FAILED:
-                latest_attempt.status = AttemptStatus.FAILED
-                latest_attempt.error_message = res.get("error_message")
-                payment.status = PaymentStatus.FAILED
-                await session.flush()
-                await PaymentEventPublisher.publish(
-                    module_instance,
-                    PaymentEventPublisher.EVENT_PAYMENT_FAILED,
-                    payment.to_dict()
+                updated = await self.repo.update_payment(
+                    pay.id,
+                    {"refunded_amount": new_refunded, "status": new_status},
+                    session=session,
                 )
-        except Exception as e:
-            return {
-                "payment_id": payment.payment_id,
-                "status": payment.status.value,
-                "verified": False,
-                "error": str(e),
-                "payment": payment.to_dict(include_attempts=True),
-            }
+                result = updated.to_dict(include_refunds=True)
 
-        return {
-            "payment_id": payment.payment_id,
-            "status": payment.status.value,
-            "verified": True,
-            "payment": payment.to_dict(include_attempts=True),
-        }
+        await self._emit_event("payment.refunded", result)
+        return result
 
-    @staticmethod
-    async def cancel_payment(
-        session: AsyncSession,
-        payment_id: str | int,
-        reason: Optional[str] = None,
-        module_instance=None,
-    ) -> Dict[str, Any]:
-        """
-        Annule une demande de paiement si son état actuel l'autorise (uniquement 'pending').
-        """
-        if isinstance(payment_id, int):
-            payment = await PaymentRepository.get_by_id(session, payment_id, lock=True)
-        else:
-            payment = await PaymentRepository.get_by_payment_id(session, str(payment_id), lock=True)
+    async def cancel_payment(self, payment_id: str) -> dict[str, Any]:
+        pay = await self.repo.get_payment(str(payment_id or "").strip())
+        if not pay:
+            raise PaymentNotFoundError(f"Paiement introuvable : {payment_id}")
+        if pay.status != "pending":
+            raise PaymentStateError("Seul un paiement en attente peut être annulé.")
+        updated = await self.repo.update_payment(pay.id, {"status": "cancelled"})
+        result = updated.to_dict()
+        await self._emit_event("payment.cancelled", result)
+        return result
 
-        if not payment:
-            raise ValueError(f"Paiement #{payment_id} introuvable.")
+    async def delete_payment(self, payment_id: str) -> dict[str, Any]:
+        pid = str(payment_id or "").strip()
+        async with self.module.app.db.get_session() as session:
+            async with session.begin():
+                entity = await self.repo.get_payment(pid, session=session)
+                if not entity:
+                    raise PaymentNotFoundError(f"Paiement introuvable : {pid}")
+                if entity.status not in ("pending", "failed", "cancelled"):
+                    raise PaymentStateError("Impossible de supprimer un paiement déjà validé ou remboursé.")
+                await self._run_before_delete(entity, pid, session)
+                await self.repo.delete_payment(pid, session=session)
+        await self._emit_event("payment.deleted", {"id": pid})
+        return {"id": pid, "deleted": True}
 
-        if payment.status != PaymentStatus.PENDING:
-            raise ValueError(
-                f"Impossible d'annuler : le paiement a le statut '{payment.status.value}'. "
-                f"Seuls les paiements en attente ('pending') peuvent être annulés."
-            )
-
-        payment.status = PaymentStatus.CANCELLED
-        await session.flush()
-
-        if module_instance:
-            await PaymentEventPublisher.publish(
-                module_instance,
-                PaymentEventPublisher.EVENT_PAYMENT_CANCELLED,
-                payment.to_dict()
-            )
-
-        return {
-            "status": "success",
-            "payment_id": payment.payment_id,
-            "payment_status": payment.status.value,
-            "reason": reason,
-        }
-
-    @staticmethod
-    async def get_payment(
-        session: AsyncSession,
-        payment_id: str | int,
-        include_attempts: bool = True,
-        include_refunds: bool = True,
-    ) -> Optional[Dict[str, Any]]:
-        if isinstance(payment_id, int):
-            payment = await PaymentRepository.get_by_id(session, payment_id)
-        else:
-            payment = await PaymentRepository.get_by_payment_id(session, str(payment_id))
-
-        if not payment:
-            return None
-        return payment.to_dict(include_attempts=include_attempts, include_refunds=include_refunds)
-
-    @staticmethod
-    async def list_payments(
-        session: AsyncSession,
-        limit: int = 50,
-        offset: int = 0,
-        status: Optional[str] = None,
-        source_type: Optional[str] = None,
-        source_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        items = await PaymentRepository.list_payments(
-            session=session,
-            limit=limit,
-            offset=offset,
-            status=status,
-            source_type=source_type,
-            source_id=source_id,
-        )
-        total = await PaymentRepository.count_payments(
-            session=session,
-            status=status,
-            source_type=source_type,
-            source_id=source_id,
-        )
-        return {
-            "total": total,
-            "count": len(items),
-            "limit": limit,
-            "offset": offset,
-            "payments": [p.to_dict() for p in items],
-        }
+    async def seed_defaults(self) -> dict[str, int]:
+        created = {"providers": 0}
+        for item in DEFAULT_PROVIDERS:
+            if not await self.repo.get_provider_by_code(item["code"]):
+                await self.repo.create_provider(
+                    {**item, "is_active": True, "source_module": PaymentConfig.DEFAULT_SOURCE_MODULE}
+                )
+                created["providers"] += 1
+        return created

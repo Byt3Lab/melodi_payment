@@ -1,12 +1,3 @@
-from .payment import PaymentModel, PaymentStatus
-from .payment_attempt import PaymentAttemptModel, AttemptStatus
-from .refund import RefundModel, RefundStatus
+from .payment_model import PaymentModel, PaymentProviderModel, RefundModel
 
-__all__ = [
-    "PaymentModel",
-    "PaymentStatus",
-    "PaymentAttemptModel",
-    "AttemptStatus",
-    "RefundModel",
-    "RefundStatus",
-]
+__all__ = ["PaymentProviderModel", "PaymentModel", "RefundModel"]

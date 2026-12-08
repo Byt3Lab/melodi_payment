@@ -1,0 +1,7 @@
+{
+  "version": 3,
+  "sources": ["router.ts"],
+  "sourcesContent": ["// @ts-nocheck\nimport { MelodiRouter } from '/static/base/melodiJS/index.js';\n\nconst EmptyView = { template: '<div></div>' };\n\nexport const router = new MelodiRouter({\n  mode: 'hash',\n  routes: [\n    { path: '/', name: 'pay-root', component: EmptyView },\n    { path: '/all', name: 'pay-all', component: EmptyView },\n    { path: '/pending', name: 'pay-pending', component: EmptyView },\n    { path: '/completed', name: 'pay-completed', component: EmptyView },\n    { path: '/providers', name: 'pay-providers', component: EmptyView },\n    { path: '*', name: 'pay-fallback', component: EmptyView },\n  ],\n});\n"],
+  "mappings": "AACA,OAAS,gBAAAA,MAAoB,iCAE7B,MAAMC,EAAY,CAAE,SAAU,aAAc,EAE/BC,EAAS,IAAIF,EAAa,CACrC,KAAM,OACN,OAAQ,CACN,CAAE,KAAM,IAAK,KAAM,WAAY,UAAWC,CAAU,EACpD,CAAE,KAAM,OAAQ,KAAM,UAAW,UAAWA,CAAU,EACtD,CAAE,KAAM,WAAY,KAAM,cAAe,UAAWA,CAAU,EAC9D,CAAE,KAAM,aAAc,KAAM,gBAAiB,UAAWA,CAAU,EAClE,CAAE,KAAM,aAAc,KAAM,gBAAiB,UAAWA,CAAU,EAClE,CAAE,KAAM,IAAK,KAAM,eAAgB,UAAWA,CAAU,CAC1D,CACF,CAAC",
+  "names": ["MelodiRouter", "EmptyView", "router"]
+}

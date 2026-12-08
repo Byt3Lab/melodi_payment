@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from core import get_prefix_table
 from core.db.base_module_tables import BaseModuleTables
 
@@ -6,11 +8,17 @@ PREFIX_TABLE = get_prefix_table(MODULE_NAME)
 
 
 class PaymentTables(BaseModuleTables):
-    """Centralisation dynamique des noms de tables SQL du module melodi_payment."""
+    """Tables SQL dynamiquement préfixées pour melodi_payment."""
+
+    PROVIDERS = f"{PREFIX_TABLE}providers"
     PAYMENTS = f"{PREFIX_TABLE}payments"
-    PAYMENT_ATTEMPTS = f"{PREFIX_TABLE}payment_attempts"
     REFUNDS = f"{PREFIX_TABLE}refunds"
 
 
-DEFAULT_EXPIRATION_MINUTES = 60
-DEFAULT_CURRENCY = "XAF"
+class PaymentConfig:
+    DEFAULT_LIMIT = 50
+    MAX_LIMIT = 500
+    DEFAULT_CURRENCY = "XAF"
+    DEFAULT_SOURCE_MODULE = "melodi_payment"
+    VALID_DIRECTIONS = ("inbound", "outbound")
+    VALID_STATUSES = ("pending", "completed", "failed", "partially_refunded", "refunded", "cancelled")

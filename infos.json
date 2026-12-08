@@ -1,9 +1,13 @@
 {
-    "version": "0.1.0",
-    "name": "melodi_payment",
-    "title": "MELODI Payment",
-    "description": "Infrastructure de paiement universelle, découplée et extensible pour MELODI.",
-    "depends": [
-        "base"
-    ]
+  "name": "melodi_payment",
+  "title": "MELODI Paiements",
+  "version": "2.0.0",
+  "description": "Infrastructure universelle autonome de paiements, remboursements et fournisseurs de paiement (Mobile Money, espèces, virements, cartes) avec traçabilité d'origine.",
+  "author": "BYT3LAB",
+  "category": "finance",
+  "icon": "payments",
+  "depends": [
+    "base"
+  ],
+  "depends_python": []
 }
