@@ -43,5 +43,11 @@
   "payment.refunded_success": "Remboursement effectué.",
   "payment.deleted_success": "Paiement supprimé.",
   "payment.empty_title": "Aucun paiement",
-  "payment.empty_desc": "Enregistrez un paiement ou laissez un module métier en initier."
+  "payment.empty_desc": "Enregistrez un paiement ou laissez un module métier en initier.",
+  "payment": {
+    "col_provider_module": "Module source",
+    "col_gateway_status": "Passerelle",
+    "gateway_connected": "Connectée",
+    "gateway_manual": "Manuelle"
+  }
 }

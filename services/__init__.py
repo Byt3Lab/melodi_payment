@@ -1,3 +1,4 @@
+from .gateway_registry import BasePaymentGateway, PaymentGatewayRegistry
 from .payment_service import (
     PaymentError,
     PaymentNotFoundError,
@@ -8,6 +9,8 @@ from .payment_service import (
 )
 
 __all__ = [
+    "BasePaymentGateway",
+    "PaymentGatewayRegistry",
     "PaymentService",
     "PaymentError",
     "PaymentValidationError",

@@ -43,5 +43,11 @@
   "payment.refunded_success": "Refund processed.",
   "payment.deleted_success": "Payment deleted.",
   "payment.empty_title": "No payments yet",
-  "payment.empty_desc": "Record a payment manually or let a business module initiate one."
+  "payment.empty_desc": "Record a payment manually or let a business module initiate one.",
+  "payment": {
+    "col_provider_module": "Source module",
+    "col_gateway_status": "Gateway",
+    "gateway_connected": "Connected",
+    "gateway_manual": "Manual"
+  }
 }

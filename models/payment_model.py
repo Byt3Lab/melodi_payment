@@ -78,6 +78,7 @@ class PaymentModel(BaseModel):
     __tablename__ = PaymentTables.PAYMENTS
     __table_args__ = (
         UniqueConstraint("payment_number", name=f"uq_{PaymentTables.PAYMENTS}_number"),
+        UniqueConstraint("idempotency_key", name=f"uq_{PaymentTables.PAYMENTS}_idempotency"),
         CheckConstraint("amount > 0", name=f"ck_{PaymentTables.PAYMENTS}_amount_pos"),
         CheckConstraint("refunded_amount >= 0", name=f"ck_{PaymentTables.PAYMENTS}_refunded_non_neg"),
         Index(f"ix_{PaymentTables.PAYMENTS}_status_dir", "status", "direction"),
@@ -94,23 +95,34 @@ class PaymentModel(BaseModel):
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     payment_number: Mapped[str] = mapped_column(String(60), nullable=False)
+    idempotency_key: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
     direction: Mapped[str] = mapped_column(String(16), default="inbound", nullable=False)  # inbound | outbound
     status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False)
     provider_code: Mapped[str] = mapped_column(String(40), default="CASH", nullable=False)
     external_reference: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    checkout_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
 
     amount: Mapped[Decimal] = mapped_column(Numeric(15, 2), nullable=False)
+    fee_amount: Mapped[Decimal] = mapped_column(Numeric(15, 2), default=Decimal("0.00"), nullable=False)
     refunded_amount: Mapped[Decimal] = mapped_column(Numeric(15, 2), default=Decimal("0.00"), nullable=False)
     currency_code: Mapped[str] = mapped_column(String(3), default=PaymentConfig.DEFAULT_CURRENCY, nullable=False)
 
-    # Snapshot payeur autonome + identifiants logiques optionnels inter-modules
+    # Snapshot payeur autonome + expéditeur / destinataire + identifiants logiques optionnels inter-modules
     payer_name: Mapped[str] = mapped_column(String(180), nullable=False)
     payer_email: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
+    sender_name: Mapped[Optional[str]] = mapped_column(String(180), nullable=True)
+    sender_email: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
+    recipient_name: Mapped[Optional[str]] = mapped_column(String(180), nullable=True)
+    recipient_email: Mapped[Optional[str]] = mapped_column(String(160), nullable=True)
+    items_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     contact_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     invoice_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     branch_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
 
     paid_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    failed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    failure_code: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    failure_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     # Traçabilité d'origine inter-modules
@@ -130,28 +142,52 @@ class PaymentModel(BaseModel):
     )
 
     refunds: Mapped[List["RefundModel"]] = relationship(
-        "RefundModel", back_populates="payment", cascade="all, delete-orphan", lazy="selectin"
+        "RefundModel",
+        primaryjoin="PaymentModel.id == foreign(RefundModel.payment_id)",
+        back_populates="payment",
+        cascade="all, delete-orphan",
+        lazy="selectin",
     )
 
     def to_dict(self, include_refunds: bool = False) -> dict[str, Any]:
+        fee = Decimal(str(self.fee_amount or 0))
         net = Decimal(str(self.amount)) - Decimal(str(self.refunded_amount))
+        settled = net - fee
+        resolved_sender = self.sender_name or (self.payer_name if self.direction == "inbound" else "Organisation")
+        resolved_recipient = self.recipient_name or ("Organisation" if self.direction == "inbound" else self.payer_name)
+        items = _loads_json(self.items_json, [])
+        if not isinstance(items, list):
+            items = []
         data = {
             "id": self.id,
             "payment_number": self.payment_number,
+            "idempotency_key": self.idempotency_key,
             "direction": self.direction,
             "status": self.status,
             "provider_code": self.provider_code,
             "external_reference": self.external_reference,
+            "checkout_url": self.checkout_url,
             "amount": float(self.amount),
+            "fee_amount": float(fee),
             "refunded_amount": float(self.refunded_amount),
             "net_amount": float(net),
+            "settled_amount": float(settled),
             "currency_code": self.currency_code,
             "payer_name": self.payer_name,
             "payer_email": self.payer_email,
+            "sender_name": resolved_sender,
+            "sender_email": self.sender_email or (self.payer_email if self.direction == "inbound" else None),
+            "recipient_name": resolved_recipient,
+            "recipient_email": self.recipient_email or (self.payer_email if self.direction == "outbound" else None),
+            "items": items,
+            "items_count": len(items),
             "contact_id": self.contact_id,
             "invoice_id": self.invoice_id,
             "branch_id": self.branch_id,
             "paid_at": self.paid_at.isoformat() if self.paid_at else None,
+            "failed_at": self.failed_at.isoformat() if self.failed_at else None,
+            "failure_code": self.failure_code,
+            "failure_reason": self.failure_reason,
             "notes": self.notes,
             "source_module": self.source_module,
             "source_entity_type": self.source_entity_type,
@@ -177,15 +213,7 @@ class RefundModel(BaseModel):
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    payment_id: Mapped[str] = mapped_column(
-        String(64),
-        ForeignKey(
-            f"{PaymentTables.PAYMENTS}.id",
-            name=f"fk_{PaymentTables.REFUNDS}_payment_id",
-            ondelete="CASCADE",
-        ),
-        nullable=False,
-    )
+    payment_id: Mapped[str] = mapped_column(String(64), nullable=False)
     amount: Mapped[Decimal] = mapped_column(Numeric(15, 2), nullable=False)
     reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(24), default="completed", nullable=False)
@@ -194,7 +222,11 @@ class RefundModel(BaseModel):
         String(80), default=PaymentConfig.DEFAULT_SOURCE_MODULE, nullable=False
     )
 
-    payment: Mapped["PaymentModel"] = relationship("PaymentModel", back_populates="refunds")
+    payment: Mapped["PaymentModel"] = relationship(
+        "PaymentModel",
+        primaryjoin="foreign(RefundModel.payment_id) == PaymentModel.id",
+        back_populates="refunds",
+    )
 
     def to_dict(self) -> dict[str, Any]:
         return {

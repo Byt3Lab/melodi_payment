@@ -7,9 +7,17 @@ class CreatePaymentPayload(TypedDict, total=False):
     direction: str
     provider_code: str
     amount: float | str
+    fee_amount: float | str
     currency_code: str
+    idempotency_key: str
+    checkout_url: str
     payer_name: str
     payer_email: str
+    sender_name: str
+    sender_email: str
+    recipient_name: str
+    recipient_email: str
+    items: list[dict[str, Any]]
     contact_id: str
     invoice_id: str
     branch_id: str

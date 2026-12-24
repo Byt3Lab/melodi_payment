@@ -25,32 +25,80 @@ class PaymentModule(ApplicationModule):
     async def run_dev_migrations(self) -> None:
         from modules.melodi_payment.models import PaymentModel, PaymentProviderModel, RefundModel
 
-        await self.app.db.create_all([PaymentProviderModel, PaymentModel, RefundModel])
+        await self.app.db.create_all([PaymentProviderModel])
+        if getattr(self.app, "db", None) is not None and self.app.db.is_postgresql():
+            import importlib
+            from core.db.partitioning import ensure_partitioned_table_pg
+            from modules.melodi_payment.config import PaymentTables
+            mig_mod = importlib.import_module("modules.melodi_payment.migrations.001_partition_payments")
+            async with self.app.db.get_session() as session:
+                await ensure_partitioned_table_pg(
+                    session,
+                    PaymentTables.PAYMENTS,
+                    mig_mod.build_payment_payments_pg_ddl(),
+                    index_sqls=mig_mod.PAYMENT_PAYMENTS_PG_INDEXES,
+                    drop_incoming_fks=True,
+                )
+                await session.commit()
+        await self.app.db.create_all([PaymentModel, RefundModel])
+        for col, col_type in [
+            ("idempotency_key", "VARCHAR(120)"),
+            ("checkout_url", "VARCHAR(500)"),
+            ("fee_amount", "NUMERIC(15, 2) DEFAULT 0.00"),
+            ("failed_at", "TIMESTAMP"),
+            ("failure_code", "VARCHAR(80)"),
+            ("failure_reason", "TEXT"),
+            ("sender_name", "VARCHAR(180)"),
+            ("sender_email", "VARCHAR(160)"),
+            ("recipient_name", "VARCHAR(180)"),
+            ("recipient_email", "VARCHAR(160)"),
+            ("items_json", "TEXT"),
+        ]:
+            try:
+                await self.app.db.execute(
+                    f"ALTER TABLE {PaymentTables.PAYMENTS} ADD COLUMN IF NOT EXISTS {col} {col_type};",
+                    query_type="write",
+                )
+            except Exception:
+                pass
 
     def _register_actions(self) -> None:
         self.add_action("payment.list", self.action_list_payments)
         self.add_action("payment.get", self.action_get_payment)
         self.add_action("payment.create", self.action_create_payment)
         self.add_action("payment.complete", self.action_complete_payment)
+        self.add_action("payment.fail", self.action_fail_payment)
         self.add_action("payment.refund", self.action_refund_payment)
         self.add_action("payment.cancel", self.action_cancel_payment)
+        self.add_action("payment.checkout", self.action_initiate_checkout)
+        self.add_action("payment.gateway.register", self.action_register_gateway)
+        self.add_action("payment.webhook.handle", self.action_handle_webhook)
         self.add_action("payment.providers.list", self.action_list_providers)
+        self.add_action("payment.providers.upsert", self.action_upsert_provider)
         self.add_action("payment.stats", self.action_stats)
         self.add_action("payment.seed", self.action_seed)
 
     def _register_routes(self) -> None:
         for router in (self.api_router, self.api_admin_router):
             router.add_route("/stats", PaymentAPIController.stats, methods=["GET"])
+            router.add_route("/filters", PaymentAPIController.filter_options, methods=["GET"])
             router.add_route("/providers", PaymentAPIController.list_providers, methods=["GET"])
+            router.add_route("/providers", PaymentAPIController.upsert_provider, methods=["POST"])
+            router.add_route("/providers/<code>", PaymentAPIController.upsert_provider, methods=["PUT", "POST"])
             router.add_route("/payments", PaymentAPIController.list_payments, methods=["GET"])
             router.add_route("/payments", PaymentAPIController.create_payment, methods=["POST"])
             # Routes d'actions fixes (§8.1)
+            router.add_route("/payments/export", PaymentAPIController.export_csv, methods=["GET"])
             router.add_route("/payments/complete", PaymentAPIController.complete_payment, methods=["POST"])
+            router.add_route("/payments/fail", PaymentAPIController.fail_payment, methods=["POST"])
+            router.add_route("/payments/checkout", PaymentAPIController.initiate_checkout, methods=["POST"])
             router.add_route("/payments/refund", PaymentAPIController.refund_payment, methods=["POST"])
             router.add_route("/payments/cancel", PaymentAPIController.cancel_payment, methods=["POST"])
             router.add_route("/payments/<payment_id>", PaymentAPIController.get_payment, methods=["GET"])
             router.add_route("/payments/<payment_id>", PaymentAPIController.delete_payment, methods=["DELETE"])
             router.add_route("/seed", PaymentAPIController.seed_defaults, methods=["POST"])
+
+        self.api_router.add_route("/webhooks/<provider_code>", PaymentAPIController.handle_webhook, methods=["POST"])
 
         self.admin_router.add_route("", PaymentWebController.index, methods=["GET"])
         self.admin_router.add_route("/", PaymentWebController.index, methods=["GET"])
@@ -143,6 +191,21 @@ class PaymentModule(ApplicationModule):
         self._register_routes()
         self._register_navigation()
 
+        try:
+            from modules.melodi_payment.config import PaymentTables
+            self.register_partitioned_table(
+                table_name=PaymentTables.PAYMENTS,
+                column="created_at",
+                interval="yearly",
+                precreate=2,
+                create_default=True,
+                retention_periods=None,
+                retention_action="detach",
+                description="Transactions de paiement (conservation légale)",
+            )
+        except Exception:
+            pass
+
         # Intégrations 100 % optionnelles
         await self.integration_with_module("melodi_invoicing", self._integrate_with_invoicing)
         await self.integration_with_module("melodi_contacts", self._integrate_with_contacts)
@@ -185,6 +248,43 @@ class PaymentModule(ApplicationModule):
         return await self.payment_service.complete_payment(
             str(p.get("payment_id") or p.get("id") or ""),
             external_reference=p.get("external_reference"),
+            fee_amount=p.get("fee_amount"),
+        )
+
+    async def action_fail_payment(self, payload: dict[str, Any]) -> dict[str, Any]:
+        p = payload or {}
+        assert self.payment_service is not None
+        return await self.payment_service.fail_payment(
+            str(p.get("payment_id") or p.get("id") or ""),
+            failure_code=p.get("failure_code"),
+            failure_reason=p.get("failure_reason"),
+        )
+
+    async def action_initiate_checkout(self, payload: dict[str, Any]) -> dict[str, Any]:
+        p = payload or {}
+        assert self.payment_service is not None
+        return await self.payment_service.initiate_checkout(
+            str(p.get("payment_id") or p.get("id") or "")
+        )
+
+    async def action_register_gateway(self, payload: dict[str, Any]) -> dict[str, Any]:
+        p = payload or {}
+        assert self.payment_service is not None
+        code = str(p.get("provider_code") or "").strip().upper()
+        gateway = p.get("gateway")
+        if not code or gateway is None:
+            raise ValueError("provider_code et gateway sont requis.")
+        self.payment_service.register_gateway(code, gateway)
+        return {"registered": True, "provider_code": code}
+
+    async def action_handle_webhook(self, payload: dict[str, Any]) -> dict[str, Any]:
+        p = payload or {}
+        assert self.payment_service is not None
+        return await self.payment_service.handle_webhook(
+            str(p.get("provider_code") or "").strip().upper(),
+            headers=dict(p.get("headers") or {}),
+            raw_body=p.get("raw_body") or b"{}",
+            payload=dict(p.get("payload") or {}),
         )
 
     async def action_refund_payment(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -205,6 +305,10 @@ class PaymentModule(ApplicationModule):
     async def action_list_providers(self, payload: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         assert self.payment_service is not None
         return await self.payment_service.list_providers()
+
+    async def action_upsert_provider(self, payload: dict[str, Any]) -> dict[str, Any]:
+        assert self.payment_service is not None
+        return await self.payment_service.upsert_provider(payload or {})
 
     async def action_stats(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         p = payload or {}

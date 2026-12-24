@@ -10,6 +10,7 @@ export const router = new MelodiRouter({
     { path: '/all', name: 'pay-all', component: EmptyView },
     { path: '/pending', name: 'pay-pending', component: EmptyView },
     { path: '/completed', name: 'pay-completed', component: EmptyView },
+    { path: '/incidents', name: 'pay-incidents', component: EmptyView },
     { path: '/providers', name: 'pay-providers', component: EmptyView },
     { path: '*', name: 'pay-fallback', component: EmptyView },
   ],

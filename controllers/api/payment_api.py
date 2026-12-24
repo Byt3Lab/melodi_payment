@@ -57,14 +57,60 @@ class PaymentAPIController:
         )
 
     @staticmethod
+    def _extract_filters(q: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "search": q.get("search") or q.get("q") or None,
+            "status": q.get("status") or None,
+            "direction": q.get("direction") or None,
+            "provider_code": q.get("provider_code") or None,
+            "currency_code": q.get("currency_code") or None,
+            "invoice_id": q.get("invoice_id") or None,
+            "contact_id": q.get("contact_id") or None,
+            "source_module": q.get("source_module") or None,
+            "reference": q.get("reference") or None,
+            "date_from": q.get("date_from") or None,
+            "date_to": q.get("date_to") or None,
+            "amount_min": q.get("amount_min") or None,
+            "amount_max": q.get("amount_max") or None,
+        }
+
+    @staticmethod
     @require_permission("melodi_payment.payment:read")
     async def stats(request: Request, response: Response):
         try:
             q = PaymentAPIController._query(request)
             data = await PaymentAPIController._get_service(request).get_stats(
-                source_module=q.get("source_module") or None
+                **PaymentAPIController._extract_filters(q)
             )
             return response.render_json({"success": True, "data": data})
+        except Exception as exc:
+            return PaymentAPIController._error_response(response, exc)
+
+    @staticmethod
+    @require_permission("melodi_payment.payment:read")
+    async def filter_options(request: Request, response: Response):
+        try:
+            data = await PaymentAPIController._get_service(request).get_filter_options()
+            return response.render_json({"success": True, "data": data})
+        except Exception as exc:
+            return PaymentAPIController._error_response(response, exc)
+
+    @staticmethod
+    @require_permission("melodi_payment.payment:read")
+    async def export_csv(request: Request, response: Response):
+        try:
+            q = PaymentAPIController._query(request)
+            csv_text = await PaymentAPIController._get_service(request).export_payments_csv(
+                **PaymentAPIController._extract_filters(q)
+            )
+            return response.render_text(
+                csv_text,
+                status_code=200,
+                headers={
+                    "Content-Type": "text/csv; charset=utf-8",
+                    "Content-Disposition": 'attachment; filename="melodi_payments_export.csv"',
+                },
+            )
         except Exception as exc:
             return PaymentAPIController._error_response(response, exc)
 
@@ -84,13 +130,7 @@ class PaymentAPIController:
             q = PaymentAPIController._query(request)
             limit, offset = PaymentAPIController._parse_pagination(q)
             res = await PaymentAPIController._get_service(request).list_payments(
-                search=q.get("search") or q.get("q") or None,
-                status=q.get("status") or None,
-                direction=q.get("direction") or None,
-                provider_code=q.get("provider_code") or None,
-                invoice_id=q.get("invoice_id") or None,
-                contact_id=q.get("contact_id") or None,
-                source_module=q.get("source_module") or None,
+                **PaymentAPIController._extract_filters(q),
                 limit=limit,
                 offset=offset,
             )
@@ -126,13 +166,74 @@ class PaymentAPIController:
 
     @staticmethod
     @require_permission("melodi_payment.payment:write")
+    async def upsert_provider(request: Request, response: Response):
+        try:
+            body = await PaymentAPIController._read_json(request)
+            if request.params.get("code") and not body.get("code"):
+                body["code"] = request.params.get("code")
+            data = await PaymentAPIController._get_service(request).upsert_provider(body)
+            return response.render_json({"success": True, "data": data})
+        except Exception as exc:
+            return PaymentAPIController._error_response(response, exc)
+
+    @staticmethod
+    @require_permission("melodi_payment.payment:write")
     async def complete_payment(request: Request, response: Response):
         try:
             body = await PaymentAPIController._read_json(request)
             q = PaymentAPIController._query(request)
             pid = body.get("payment_id") or body.get("id") or q.get("id")
             data = await PaymentAPIController._get_service(request).complete_payment(
-                str(pid or ""), external_reference=body.get("external_reference")
+                str(pid or ""),
+                external_reference=body.get("external_reference"),
+                fee_amount=body.get("fee_amount"),
+            )
+            return response.render_json({"success": True, "data": data})
+        except Exception as exc:
+            return PaymentAPIController._error_response(response, exc)
+
+    @staticmethod
+    @require_permission("melodi_payment.payment:write")
+    async def fail_payment(request: Request, response: Response):
+        try:
+            body = await PaymentAPIController._read_json(request)
+            q = PaymentAPIController._query(request)
+            pid = body.get("payment_id") or body.get("id") or q.get("id")
+            data = await PaymentAPIController._get_service(request).fail_payment(
+                str(pid or ""),
+                failure_code=body.get("failure_code"),
+                failure_reason=body.get("failure_reason"),
+            )
+            return response.render_json({"success": True, "data": data})
+        except Exception as exc:
+            return PaymentAPIController._error_response(response, exc)
+
+    @staticmethod
+    @require_permission("melodi_payment.payment:write")
+    async def initiate_checkout(request: Request, response: Response):
+        try:
+            body = await PaymentAPIController._read_json(request)
+            pid = body.get("payment_id") or body.get("id") or request.params.get("payment_id")
+            data = await PaymentAPIController._get_service(request).initiate_checkout(str(pid or ""))
+            return response.render_json({"success": True, "data": data})
+        except Exception as exc:
+            return PaymentAPIController._error_response(response, exc)
+
+    @staticmethod
+    async def handle_webhook(request: Request, response: Response):
+        try:
+            provider_code = str(request.params.get("provider_code") or "").strip().upper()
+            body = await PaymentAPIController._read_json(request)
+            raw_body = getattr(request, "data", None)
+            if not isinstance(raw_body, (bytes, bytearray)):
+                import json
+                raw_body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers = dict(getattr(request, "headers", None) or {})
+            data = await PaymentAPIController._get_service(request).handle_webhook(
+                provider_code,
+                headers=headers,
+                raw_body=bytes(raw_body),
+                payload=body,
             )
             return response.render_json({"success": True, "data": data})
         except Exception as exc:
