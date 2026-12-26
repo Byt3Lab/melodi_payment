@@ -103,9 +103,9 @@ class PaymentAPIController:
             csv_text = await PaymentAPIController._get_service(request).export_payments_csv(
                 **PaymentAPIController._extract_filters(q)
             )
-            return response.render_text(
+            return await response.make_response(
                 csv_text,
-                status_code=200,
+                status=200,
                 headers={
                     "Content-Type": "text/csv; charset=utf-8",
                     "Content-Disposition": 'attachment; filename="melodi_payments_export.csv"',

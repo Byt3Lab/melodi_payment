@@ -49,7 +49,20 @@ function mountPaymentSpa() {
         labels,
         selectedPayment: null as any,
         showAdvancedFilters: false,
+        provPage: 1,
+        provPerPage: 20,
       };
+    },
+    computed: {
+      paginatedProviders(): any[] {
+        const list = this.$store.state.providers || [];
+        const helper = (window as any).melodi?.pagination;
+        if (helper && typeof helper.slice === 'function') {
+          return helper.slice(list, this.provPage, this.provPerPage);
+        }
+        const start = (this.provPage - 1) * this.provPerPage;
+        return list.slice(start, start + this.provPerPage);
+      },
     },
     template: `
       <div>
@@ -211,7 +224,7 @@ function mountPaymentSpa() {
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="p in $store.state.providers" :key="p.id">
+                <tr v-for="p in paginatedProviders" :key="p.id">
                   <td><span class="ds-badge ds-badge-neutral pay-code-chip">[[ p.code ]]</span></td>
                   <td class="fw-semibold">[[ p.name ]]</td>
                   <td><span class="ds-badge ds-badge-info">[[ p.provider_type ]]</span></td>
@@ -225,6 +238,15 @@ function mountPaymentSpa() {
                 </tr>
               </tbody>
             </table>
+          </div>
+          <div v-if="$store.state.providers.length > 0" class="px-3 pb-2">
+            <ds-pagination
+              :page="provPage"
+              :per-page="provPerPage"
+              :total="$store.state.providers.length"
+              @page-change="onProvidersPageChange"
+              @per-page-change="onProvidersPerPageChange"
+            ></ds-pagination>
           </div>
         </div>
 
@@ -300,6 +322,15 @@ function mountPaymentSpa() {
                 </tr>
               </tbody>
             </table>
+          </div>
+          <div class="px-3 pb-2">
+            <ds-pagination
+              :page="$store.state.page"
+              :per-page="$store.state.perPage"
+              :total="$store.state.total"
+              @page-change="onPaymentsPageChange"
+              @per-page-change="onPaymentsPerPageChange"
+            ></ds-pagination>
           </div>
         </div>
 
@@ -438,6 +469,21 @@ function mountPaymentSpa() {
       resetFilters() {
         this.$store.commit('RESET_FILTERS');
         this.$store.dispatch('fetchAll');
+      },
+      onPaymentsPageChange(e: CustomEvent) {
+        this.$store.commit('SET_PAGE', Number(e?.detail?.page) || 1);
+        this.$store.dispatch('fetchAll');
+      },
+      onPaymentsPerPageChange(e: CustomEvent) {
+        this.$store.commit('SET_PER_PAGE', Number(e?.detail?.perPage) || 20);
+        this.$store.dispatch('fetchAll');
+      },
+      onProvidersPageChange(e: CustomEvent) {
+        this.provPage = Number(e?.detail?.page) || 1;
+      },
+      onProvidersPerPageChange(e: CustomEvent) {
+        this.provPerPage = Number(e?.detail?.perPage) || 20;
+        this.provPage = 1;
       },
       async exportCsv() {
         const url = await this.$store.dispatch('getExportUrl');

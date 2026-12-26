@@ -1,4 +1,4 @@
-import{createApp as r}from"/static/base/melodiJS/index.js";import{store as m}from"./store.js";import{router as p}from"./router.js";function u(){const s=document.getElementById("melodi-payment-i18n");if(!s)return{};try{return JSON.parse(s.textContent||"{}")}catch{return{}}}function b(s,a){const d=window._url;return typeof d=="function"?d("icons",a?{name:s,fill:a}:{name:s}):`/static_base_icons?name=${encodeURIComponent(s)}${a?`&fill=${encodeURIComponent(a)}`:""}`}function o(s){if(!s)return"\u2014";try{const a=new Date(s);return Number.isNaN(a.getTime())?s:a.toLocaleString("fr-FR",{day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit"})}catch{return s}}function c(){if(!document.getElementById("melodi-payment-app"))return;const a=u();let d=null;const n=r({delimiters:["[[","]]"],data(){return{labels:a,selectedPayment:null,showAdvancedFilters:!1}},template:`
+import{createApp as r}from"/static/base/melodiJS/index.js";import{store as p}from"./store.js";import{router as m}from"./router.js";function u(){const s=document.getElementById("melodi-payment-i18n");if(!s)return{};try{return JSON.parse(s.textContent||"{}")}catch{return{}}}function b(s,a){const n=window._url;return typeof n=="function"?n("icons",a?{name:s,fill:a}:{name:s}):`/static_base_icons?name=${encodeURIComponent(s)}${a?`&fill=${encodeURIComponent(a)}`:""}`}function o(s){if(!s)return"\u2014";try{const a=new Date(s);return Number.isNaN(a.getTime())?s:a.toLocaleString("fr-FR",{day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit"})}catch{return s}}function c(){if(!document.getElementById("melodi-payment-app"))return;const a=u();let n=null;const i=r({delimiters:["[[","]]"],data(){return{labels:a,selectedPayment:null,showAdvancedFilters:!1,provPage:1,provPerPage:20}},computed:{paginatedProviders(){const e=this.$store.state.providers||[],t=window.melodi?.pagination;if(t&&typeof t.slice=="function")return t.slice(e,this.provPage,this.provPerPage);const d=(this.provPage-1)*this.provPerPage;return e.slice(d,d+this.provPerPage)}},template:`
       <div>
         <div class="d-flex flex-column flex-md-row justify-content-between align-items-stretch align-items-md-center gap-3 mb-3">
           <div>
@@ -158,7 +158,7 @@ import{createApp as r}from"/static/base/melodiJS/index.js";import{store as m}fro
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="p in $store.state.providers" :key="p.id">
+                <tr v-for="p in paginatedProviders" :key="p.id">
                   <td><span class="ds-badge ds-badge-neutral pay-code-chip">[[ p.code ]]</span></td>
                   <td class="fw-semibold">[[ p.name ]]</td>
                   <td><span class="ds-badge ds-badge-info">[[ p.provider_type ]]</span></td>
@@ -172,6 +172,15 @@ import{createApp as r}from"/static/base/melodiJS/index.js";import{store as m}fro
                 </tr>
               </tbody>
             </table>
+          </div>
+          <div v-if="$store.state.providers.length > 0" class="px-3 pb-2">
+            <ds-pagination
+              :page="provPage"
+              :per-page="provPerPage"
+              :total="$store.state.providers.length"
+              @page-change="onProvidersPageChange"
+              @per-page-change="onProvidersPerPageChange"
+            ></ds-pagination>
           </div>
         </div>
 
@@ -247,6 +256,15 @@ import{createApp as r}from"/static/base/melodiJS/index.js";import{store as m}fro
                 </tr>
               </tbody>
             </table>
+          </div>
+          <div class="px-3 pb-2">
+            <ds-pagination
+              :page="$store.state.page"
+              :per-page="$store.state.perPage"
+              :total="$store.state.total"
+              @page-change="onPaymentsPageChange"
+              @per-page-change="onPaymentsPerPageChange"
+            ></ds-pagination>
           </div>
         </div>
 
@@ -356,13 +374,13 @@ import{createApp as r}from"/static/base/melodiJS/index.js";import{store as m}fro
           </div>
         </div>
       </div>
-    `,methods:{icon(e,t){return b(e,t)},formatDate:o,statusBadge(e){return e==="completed"?"ds-badge-success":e==="pending"||e==="partially_refunded"?"ds-badge-warning":e==="failed"||e==="cancelled"||e==="refunded"?"ds-badge-danger":"ds-badge-neutral"},setTab(e){this.$store.commit("SET_TAB",e),this.$router.push("/"+e),this.$store.dispatch("fetchAll")},onFilterImmediate(e,t){this.$store.commit("SET_FILTER",{key:e,value:t}),this.$store.dispatch("fetchAll")},onFilterDebounced(e,t){this.$store.commit("SET_FILTER",{key:e,value:t}),d&&clearTimeout(d),d=setTimeout(()=>this.$store.dispatch("fetchAll"),250)},resetFilters(){this.$store.commit("RESET_FILTERS"),this.$store.dispatch("fetchAll")},async exportCsv(){const e=await this.$store.dispatch("getExportUrl");e&&window.open(e,"_blank")},openDetail(e){this.selectedPayment=e},printReceipt(e){const t=window.open("","_blank","width=720,height=800");if(!t)return;const i=(e.items||[]).map(l=>`<tr><td>${l.name}</td><td style="text-align:right">${l.quantity}</td><td style="text-align:right">${l.total_ttc} ${e.currency_code}</td></tr>`).join("");t.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Re\xE7u ${e.payment_number}</title>
+    `,methods:{icon(e,t){return b(e,t)},formatDate:o,statusBadge(e){return e==="completed"?"ds-badge-success":e==="pending"||e==="partially_refunded"?"ds-badge-warning":e==="failed"||e==="cancelled"||e==="refunded"?"ds-badge-danger":"ds-badge-neutral"},setTab(e){this.$store.commit("SET_TAB",e),this.$router.push("/"+e),this.$store.dispatch("fetchAll")},onFilterImmediate(e,t){this.$store.commit("SET_FILTER",{key:e,value:t}),this.$store.dispatch("fetchAll")},onFilterDebounced(e,t){this.$store.commit("SET_FILTER",{key:e,value:t}),n&&clearTimeout(n),n=setTimeout(()=>this.$store.dispatch("fetchAll"),250)},resetFilters(){this.$store.commit("RESET_FILTERS"),this.$store.dispatch("fetchAll")},onPaymentsPageChange(e){this.$store.commit("SET_PAGE",Number(e?.detail?.page)||1),this.$store.dispatch("fetchAll")},onPaymentsPerPageChange(e){this.$store.commit("SET_PER_PAGE",Number(e?.detail?.perPage)||20),this.$store.dispatch("fetchAll")},onProvidersPageChange(e){this.provPage=Number(e?.detail?.page)||1},onProvidersPerPageChange(e){this.provPerPage=Number(e?.detail?.perPage)||20,this.provPage=1},async exportCsv(){const e=await this.$store.dispatch("getExportUrl");e&&window.open(e,"_blank")},openDetail(e){this.selectedPayment=e},printReceipt(e){const t=window.open("","_blank","width=720,height=800");if(!t)return;const d=(e.items||[]).map(l=>`<tr><td>${l.name}</td><td style="text-align:right">${l.quantity}</td><td style="text-align:right">${l.total_ttc} ${e.currency_code}</td></tr>`).join("");t.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Re\xE7u ${e.payment_number}</title>
           <style>body{font-family:system-ui,sans-serif;padding:32px;color:#0f172a}table{width:100%;border-collapse:collapse;margin:16px 0}th,td{border:1px solid #cbd5e1;padding:8px;font-size:13px}.head{display:flex;justify-content:space-between;border-bottom:2px solid #0f172a;padding-bottom:12px;margin-bottom:16px}</style>
           </head><body>
           <div class="head"><div><h2 style="margin:0">RE\xC7U DE PAIEMENT</h2><div>${e.payment_number}</div></div><div style="text-align:right"><strong>${e.direction==="inbound"?"ENCAISSEMENT":"D\xC9CAISSEMENT"}</strong><div>${o(e.paid_at||e.created_at)}</div></div></div>
           <p><strong>Exp\xE9diteur :</strong> ${e.sender_name||e.payer_name}<br><strong>Destinataire :</strong> ${e.recipient_name||"Organisation"}<br><strong>Moyen :</strong> ${e.provider_code} \u2022 <strong>Module :</strong> ${e.source_module}<br><strong>R\xE9f\xE9rence :</strong> ${e.external_reference||e.source_reference||"\u2014"}</p>
-          ${i?`<table><thead><tr><th>Article</th><th style="text-align:right">Qt\xE9</th><th style="text-align:right">Total TTC</th></tr></thead><tbody>${i}</tbody></table>`:""}
+          ${d?`<table><thead><tr><th>Article</th><th style="text-align:right">Qt\xE9</th><th style="text-align:right">Total TTC</th></tr></thead><tbody>${d}</tbody></table>`:""}
           <h3>Total TTC : ${e.amount} ${e.currency_code}</h3>
           <p>Frais : ${e.fee_amount||0} ${e.currency_code} \u2022 Net r\xE9gl\xE9 : ${e.settled_amount} ${e.currency_code}</p>
-          </body></html>`),t.document.close(),t.print()},async onComplete(e){await this.$store.dispatch("runAction",{action:"complete",payload:{payment_id:e},successMessage:this.labels.completedSuccess})},async onFail(e){const t=window.prompt("Motif de l'\xE9chec du paiement :","Transaction non v\xE9rifi\xE9e");t!==null&&await this.$store.dispatch("runAction",{action:"fail",payload:{payment_id:e,failure_code:"MANUAL_FAIL",failure_reason:t},successMessage:"Paiement marqu\xE9 comme \xE9chou\xE9."})},async onRefund(e){const t=window.prompt(this.labels.refundPrompt||"Montant \xE0 rembourser :",String(e.net_amount));t&&await this.$store.dispatch("runAction",{action:"refund",payload:{payment_id:e.id,amount:t},successMessage:this.labels.refundedSuccess})},async onDelete(e){window.confirm(this.labels.deleteConfirm||"Confirmer ?")&&await this.$store.dispatch("deletePayment",{id:e,successMessage:this.labels.deletedSuccess})}},mounted(){const e=(window.location.hash||"").replace(/^#\/?/,"").split("?")[0];["all","pending","completed","incidents","providers"].includes(e)&&this.$store.commit("SET_TAB",e),this.$store.dispatch("fetchAll")}});n.use(m),n.use(p),n.mount("#melodi-payment-app")}document.readyState==="loading"?document.addEventListener("DOMContentLoaded",c):c();
+          </body></html>`),t.document.close(),t.print()},async onComplete(e){await this.$store.dispatch("runAction",{action:"complete",payload:{payment_id:e},successMessage:this.labels.completedSuccess})},async onFail(e){const t=window.prompt("Motif de l'\xE9chec du paiement :","Transaction non v\xE9rifi\xE9e");t!==null&&await this.$store.dispatch("runAction",{action:"fail",payload:{payment_id:e,failure_code:"MANUAL_FAIL",failure_reason:t},successMessage:"Paiement marqu\xE9 comme \xE9chou\xE9."})},async onRefund(e){const t=window.prompt(this.labels.refundPrompt||"Montant \xE0 rembourser :",String(e.net_amount));t&&await this.$store.dispatch("runAction",{action:"refund",payload:{payment_id:e.id,amount:t},successMessage:this.labels.refundedSuccess})},async onDelete(e){window.confirm(this.labels.deleteConfirm||"Confirmer ?")&&await this.$store.dispatch("deletePayment",{id:e,successMessage:this.labels.deletedSuccess})}},mounted(){const e=(window.location.hash||"").replace(/^#\/?/,"").split("?")[0];["all","pending","completed","incidents","providers"].includes(e)&&this.$store.commit("SET_TAB",e),this.$store.dispatch("fetchAll")}});i.use(p),i.use(m),i.mount("#melodi-payment-app")}document.readyState==="loading"?document.addEventListener("DOMContentLoaded",c):c();
 //# sourceMappingURL=app.js.map
