@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from core.module import ApplicationModule, Permission
+from core.module import ApplicationModule, Perm
 from modules.melodi_payment.config import PaymentTables
 from modules.melodi_payment.controllers.api import PaymentAPIController
 from modules.melodi_payment.controllers.web import PaymentWebController
@@ -16,11 +16,10 @@ class PaymentModule(ApplicationModule):
         super().__init__(name="melodi_payment", router_name="melodi_payment")
         self.payment_service: PaymentService | None = None
 
-    def _get_permissions(self) -> list[Permission]:
-        return [
-            Permission(self, "payment:read", description="Consulter les paiements, remboursements et moyens de paiement"),
-            Permission(self, "payment:write", description="Enregistrer, valider, rembourser et annuler des paiements"),
-        ]
+    permissions = [
+        Perm("payment:read", description="Consulter les paiements, remboursements et moyens de paiement"),
+        Perm("payment:write", description="Enregistrer, valider, rembourser et annuler des paiements"),
+    ]
 
     async def run_dev_migrations(self) -> None:
         from modules.melodi_payment.models import PaymentModel, PaymentProviderModel, RefundModel
@@ -181,7 +180,6 @@ class PaymentModule(ApplicationModule):
         )
 
     async def load(self) -> None:
-        self.permissions = self._get_permissions()
         self.payment_service = PaymentService(self)
 
         if getattr(getattr(self.app, "server", None), "app", None) and self.app.server.app.debug:
